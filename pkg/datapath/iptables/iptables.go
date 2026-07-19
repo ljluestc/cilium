@@ -591,7 +591,62 @@ func (m *manager) Start(ctx cell.HookContext) error {
 	}
 	m.haveBPFSocketAssign = m.sharedCfg.EnableBPFTProxy
 
+	m.detectIPTablesMixup()
+
 	return nil
+}
+
+// detectIPTablesMixup checks for mutual inclusion of iptables-nft and
+// iptables-legacy rules for all configured address families.
+// See https://github.com/kubernetes-sigs/iptables-wrappers#background for context.
+func (m *manager) detectIPTablesMixup() {
+	m.detectIPTablesMixupFor(m.ip4tables, "/proc/net/ip_tables_names", "/sys/module/nf_tables")
+	if m.haveIp6tables {
+		m.detectIPTablesMixupFor(m.ip6tables, "/proc/net/ip6tables_names", "/sys/module/nf_tables")
+	}
+}
+
+// detectIPTablesMixupFor checks whether both iptables-nft and iptables-legacy
+// rules are present for a given iptables program. legacyNamesPath lists tables
+// registered with the legacy xtables backend (/proc/net/ip_tables_names or
+// /proc/net/ip6tables_names); nftModulePath is the sysfs path that exists when
+// the nf_tables kernel module is loaded (/sys/module/nf_tables).
+func (m *manager) detectIPTablesMixupFor(ipt iptablesInterface, legacyNamesPath, nftModulePath string) {
+	mode := ipt.getMode()
+	switch mode {
+	case "nft":
+		// Using the nft backend. Warn if the legacy xtables backend also has
+		// tables with rules installed — this causes non-deterministic packet
+		// handling because the two backends operate on disjoint rule sets.
+		data, err := os.ReadFile(legacyNamesPath)
+		if err != nil || len(strings.TrimSpace(string(data))) == 0 {
+			return
+		}
+		m.logger.Warn(
+			"Both iptables-nft and iptables-legacy rules are present in the kernel. "+
+				"This may cause traffic disruption. "+
+				"See https://github.com/kubernetes-sigs/iptables-wrappers#background",
+			logfields.Prog, ipt.getProg(),
+			logfields.Mode, mode,
+			"conflictingMode", "legacy",
+			"legacyTables", strings.TrimSpace(string(data)),
+		)
+	case "legacy":
+		// Using the legacy backend. If the nf_tables kernel module is loaded
+		// it is likely that another component (e.g. kube-proxy) has installed
+		// rules through iptables-nft, creating a split-backend situation.
+		if _, err := os.Stat(nftModulePath); err != nil {
+			return
+		}
+		m.logger.Warn(
+			"Both iptables-legacy and the nf_tables kernel module are active. "+
+				"If iptables-nft rules are also present this may cause traffic disruption. "+
+				"See https://github.com/kubernetes-sigs/iptables-wrappers#background",
+			logfields.Prog, ipt.getProg(),
+			logfields.Mode, mode,
+			"conflictingMode", "nft",
+		)
+	}
 }
 
 func (m *manager) Stop(ctx cell.HookContext) error {

@@ -4,8 +4,12 @@
 package iptables
 
 import (
+	"bytes"
 	"fmt"
+	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -1294,6 +1298,95 @@ func TestInstallMasqueradeRouteSourceRules(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, mockProg.checkExpectations())
 }
+func TestDetectIPTablesMixupFor(t *testing.T) {
+	// newLogger returns a slog.Logger that writes text to the supplied buffer.
+	newLogger := func(buf *bytes.Buffer) *slog.Logger {
+		return slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+
+	t.Run("nft mode with legacy tables present warns", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		legacyNamesPath := filepath.Join(tmpDir, "ip_tables_names")
+		require.NoError(t, os.WriteFile(legacyNamesPath, []byte("filter\nnat\n"), 0644))
+		nftModulePath := filepath.Join(tmpDir, "nf_tables") // does not exist
+
+		var buf bytes.Buffer
+		m := &manager{logger: newLogger(&buf)}
+		mock := &mockIptables{t: t, prog: "iptables", mode: "nft"}
+
+		m.detectIPTablesMixupFor(mock, legacyNamesPath, nftModulePath)
+		assert.Contains(t, buf.String(), "iptables-nft and iptables-legacy rules are present")
+	})
+
+	t.Run("nft mode with empty legacy names file does not warn", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		legacyNamesPath := filepath.Join(tmpDir, "ip_tables_names")
+		require.NoError(t, os.WriteFile(legacyNamesPath, []byte("\n"), 0644))
+		nftModulePath := filepath.Join(tmpDir, "nf_tables")
+
+		var buf bytes.Buffer
+		m := &manager{logger: newLogger(&buf)}
+		mock := &mockIptables{t: t, prog: "iptables", mode: "nft"}
+
+		m.detectIPTablesMixupFor(mock, legacyNamesPath, nftModulePath)
+		assert.Empty(t, buf.String())
+	})
+
+	t.Run("nft mode with missing legacy names file does not warn", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		legacyNamesPath := filepath.Join(tmpDir, "ip_tables_names") // not created
+		nftModulePath := filepath.Join(tmpDir, "nf_tables")
+
+		var buf bytes.Buffer
+		m := &manager{logger: newLogger(&buf)}
+		mock := &mockIptables{t: t, prog: "iptables", mode: "nft"}
+
+		m.detectIPTablesMixupFor(mock, legacyNamesPath, nftModulePath)
+		assert.Empty(t, buf.String())
+	})
+
+	t.Run("legacy mode with nf_tables module loaded warns", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		legacyNamesPath := filepath.Join(tmpDir, "ip_tables_names")
+		nftModulePath := filepath.Join(tmpDir, "nf_tables")
+		require.NoError(t, os.MkdirAll(nftModulePath, 0755))
+
+		var buf bytes.Buffer
+		m := &manager{logger: newLogger(&buf)}
+		mock := &mockIptables{t: t, prog: "iptables", mode: "legacy"}
+
+		m.detectIPTablesMixupFor(mock, legacyNamesPath, nftModulePath)
+		assert.Contains(t, buf.String(), "iptables-legacy and the nf_tables kernel module are active")
+	})
+
+	t.Run("legacy mode without nf_tables module does not warn", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		legacyNamesPath := filepath.Join(tmpDir, "ip_tables_names")
+		nftModulePath := filepath.Join(tmpDir, "nf_tables") // does not exist
+
+		var buf bytes.Buffer
+		m := &manager{logger: newLogger(&buf)}
+		mock := &mockIptables{t: t, prog: "iptables", mode: "legacy"}
+
+		m.detectIPTablesMixupFor(mock, legacyNamesPath, nftModulePath)
+		assert.Empty(t, buf.String())
+	})
+
+	t.Run("ip6tables nft mode with legacy tables present warns", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		legacyNamesPath := filepath.Join(tmpDir, "ip6tables_names")
+		require.NoError(t, os.WriteFile(legacyNamesPath, []byte("filter\n"), 0644))
+		nftModulePath := filepath.Join(tmpDir, "nf_tables")
+
+		var buf bytes.Buffer
+		m := &manager{logger: newLogger(&buf)}
+		mock := &mockIptables{t: t, prog: "ip6tables", mode: "nft"}
+
+		m.detectIPTablesMixupFor(mock, legacyNamesPath, nftModulePath)
+		assert.Contains(t, buf.String(), "iptables-nft and iptables-legacy rules are present")
+	})
+}
+
 func mustParseCIDR(s string) *net.IPNet {
 	_, n, err := net.ParseCIDR(s)
 	if err != nil {
