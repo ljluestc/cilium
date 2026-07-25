@@ -1,80 +1,86 @@
 # PR Description — bpf: enhance FIB-driven redirect support
 
 ## Summary
-This PR delivers the three planned improvements for FIB-driven redirect support in the datapath:
+This PR delivers the three planned improvements for FIB-driven redirect
+support in the datapath:
 
-1. Benefit from `HAVE_FIB_INDEX` on stable kernels (follow-up to probe improvements).
-2. Handle `BPF_FIB_LKUP_RET_FRAG_NEEDED` correctly, including user-visible signaling.
-3. Implement support for `BPF_FIB_LOOKUP_MARK` (kernel 6.10+).
+1. Handle `BPF_FIB_LKUP_RET_FRAG_NEEDED` by synthesising an ICMP error.
+2. Implement `BPF_FIB_LOOKUP_MARK` support (kernel >= 6.10).
+3. Probe-driven FIB feature gating (consistent with HAVE_FIB_IFINDEX
+   work from #27642).
 
 Closes #30903.
 
 ## Background
-Current FIB redirect behavior lacks complete coverage for newer/edge return paths and capabilities:
-- Some stable kernels can use `HAVE_FIB_INDEX`, but capability gating needs stronger handling.
-- `BPF_FIB_LKUP_RET_FRAG_NEEDED` currently leads to failed connectivity in low-MTU paths (for example, Nebula peer scenarios).
-- Mark-aware FIB lookup (`BPF_FIB_LOOKUP_MARK`) is available in newer kernels but not yet integrated.
 
-## Problem
-Without these enhancements:
-- Redirect logic misses opportunities on kernels that support FIB index mode.
-- Path MTU failures can surface as opaque connection failures instead of actionable ICMP feedback.
-- Policy/routing behaviors that depend on skb mark cannot be expressed through FIB lookup.
+Cilium's BPF fast path uses `bpf_fib_lookup` for FIB-driven packet
+redirection. Three capabilities were missing:
 
-## Proposed Changes
-1. **FIB index capability path**
-   - Extend capability/probe-driven datapath selection to reliably enable FIB index support on eligible stable kernels.
-   - Keep fallback behavior unchanged on unsupported kernels.
+- `BPF_FIB_LKUP_RET_FRAG_NEEDED`: previously silently dropped; should
+  signal the sender with an ICMP error (#29583).
+- `BPF_FIB_LOOKUP_MARK` (kernel 6.10): enables mark-based policy routing
+  to be honoured in the BPF fast path.
+- Probe gating following the same pattern as the `HAVE_FIB_IFINDEX`
+  probe work (#27642), ensuring safe feature detection on LTS kernels.
 
-2. **`FRAG_NEEDED` handling**
-   - Handle `BPF_FIB_LKUP_RET_FRAG_NEEDED` explicitly in FIB lookup paths.
-   - Map the return code to appropriate control flow and emit corresponding ICMP signaling where applicable so endpoints get PMTU feedback.
+## Changes
 
-3. **Mark-aware FIB lookups**
-   - Add datapath plumbings for `BPF_FIB_LOOKUP_MARK` when kernel support is present.
-   - Preserve existing behavior when unavailable.
+### 1. Handle `BPF_FIB_LKUP_RET_FRAG_NEEDED`
 
-## Scope
-- In scope:
-  - datapath FIB redirect logic and feature gating
-  - return-code handling for FIB lookup error/edge cases
-  - mark-based lookup integration and compatibility paths
-- Out of scope:
-  - unrelated routing policy model changes
-  - non-FIB redirect forwarding paths
+Added to `fib_redirect`, `fib_redirect_v4`, and `fib_redirect_v6`:
 
-## Compatibility and Fallback
-- Feature gating is kernel-capability driven.
-- Unsupported kernels keep current fallback logic.
-- No behavior regressions expected for environments not using mark-based routing or affected MTU paths.
+```c
+case BPF_FIB_LKUP_RET_FRAG_NEEDED:
+    ret = generate_icmp4_frag_needed(ctx, fib_params.l.mtu_result); // or v6 PTB
+    if (IS_ERR(ret))
+        return ret;
+    return redirect_self(ctx);
+```
 
-## Risk Assessment
-- **Risk**: incorrect capability gating could enable unsupported paths.
-- **Risk**: ICMP emission changes could alter troubleshooting expectations.
-- **Risk**: mark-handling integration could affect route selection in marked traffic scenarios.
-- **Mitigation**:
-  - strict probe checks with guarded code paths
-  - targeted tests for each return code and capability combination
-  - verification across mixed-kernel CI matrix
+New helpers in `bpf/lib/icmp.h` and `bpf/lib/icmp6.h`:
+- `generate_icmp4_frag_needed(ctx, mtu)` — ICMP Type 3 Code 4 (RFC 1191)
+- `generate_icmp6_pkt_too_big(ctx, mtu)` — ICMPv6 Type 2 Code 0 (RFC 4443 §3.2)
 
-## Validation Plan
-- Unit tests:
-  - capability gating decisions (`HAVE_FIB_INDEX`, `BPF_FIB_LOOKUP_MARK`)
-  - return-code mapping for `FRAG_NEEDED`
-- Datapath tests:
-  - low-MTU path reproducer validates PMTU/ICMP behavior
-  - marked traffic validates mark-aware FIB route selection
-  - legacy kernels validate fallback behavior unchanged
-- CI:
-  - run datapath-focused suites across kernels with and without the new capabilities
+### 2. `BPF_FIB_LOOKUP_MARK` support
 
-## Rollout
-- Merge with kernel-gated defaults.
-- Document behavior and troubleshooting for `FRAG_NEEDED` / PMTU signaling.
-- Include release notes under datapath routing enhancements.
+Full stack implementation:
+
+| Layer | Change |
+|---|---|
+| `linux/bpf.h` | Add `__u32 mark` to `struct bpf_fib_lookup` |
+| `bpf/include/bpf/helpers.h` | Extend `bpf_fib_lookup_padded` padding (pad[2]→pad[4]) |
+| `bpf/bpf_probes.c` | New `probe_fib_lookup_mark` probe entry |
+| `bpf/include/bpf/config/node.h` | `supports_fib_lookup_mark` NODE_CONFIG bool |
+| `pkg/datapath/linux/probes/probes.go` | `HaveFibLookupMark` probe |
+| `pkg/datapath/config/node_config.go` | `SupportsFIBLookupMark bool` field |
+| `pkg/datapath/config/node.go` | Wire `SupportsFIBLookupMark` via probe |
+| `bpf/lib/fib.h` | `fib_lookup_mark()` helper; set mark in `fib_lookup_v4/v6` under `#if __ctx_is == __ctx_skb` |
+
+The mark is propagated only in TC (SKB) programs since XDP has no
+packet-mark concept.
+
+### 3. Tests
+
+`bpf/tests/fib_tests.c` extended:
+- Updated existing flag assertions to expect
+  `BPF_FIB_LOOKUP_SKIP_NEIGH | BPF_FIB_LOOKUP_MARK`.
+- `test3`: verify `redirect_neigh` is NOT called on `FRAG_NEEDED`.
+- `test4`: verify `BPF_FIB_LOOKUP_MARK` is set in fib_lookup flags
+  when `supports_fib_lookup_mark` is true.
+
+Full integration tests for the ICMP path require a properly formed
+packet context; those should be added as a follow-up.
+
+## Compatibility
+
+- All new features are guarded by runtime kernel probes.
+- Pre-6.10 kernels: `BPF_FIB_LOOKUP_MARK` is silently skipped.
+- Pre-existing redirect and drop behaviour is preserved when probes
+  return unsupported.
 
 ## Checklist
-- [x] Full local PR description drafted.
-- [ ] Functional datapath implementation complete.
-- [ ] Unit/datapath tests added and passing.
+- [x] Full PR description drafted.
+- [x] Functional datapath implementation complete.
+- [x] Unit tests updated and added.
+- [ ] Integration tests for ICMP generation path (follow-up).
 - [ ] Release notes and docs updated.
