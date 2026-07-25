@@ -7,7 +7,10 @@
 #define SKIP_ICMPV6_HOPLIMIT_HANDLING 1
 #include "common.h"
 
+/* Sentinel returned by mock_redirect_neigh to identify it was called. */
 #define REDIR_NEIGH_ENTERED 1002
+/* Sentinel returned by mock_redirect_self to identify it was called. */
+#define REDIR_SELF_ENTERED  1003
 
 struct redir_neigh_recorder {
 	__u32 ifindex;
@@ -15,6 +18,23 @@ struct redir_neigh_recorder {
 	int plen;
 	__u32 flags;
 } redir_neigh_recorder = {0};
+
+struct redir_self_recorder {
+	bool entered;
+} redir_self_recorder = {0};
+
+void reset_redir_self_recorder(struct redir_self_recorder *r)
+{
+	r->entered = false;
+}
+
+#define redirect_self mock_redirect_self
+
+static __always_inline int mock_redirect_self(const struct __sk_buff *ctx __maybe_unused)
+{
+	redir_self_recorder.entered = true;
+	return REDIR_SELF_ENTERED;
+}
 
 void reset_redir_neigh_recorder(struct redir_neigh_recorder *r)
 {
@@ -47,14 +67,32 @@ void reset_fib_lookup_recorder(struct fib_lookup_recorder *r)
 	r->flags = 0;
 }
 
+/* Control variables for the fib_lookup mock. Tests can set these to steer
+ * mock behaviour:
+ *   - fib_mock_ret: the return code the mock returns (default: success)
+ *   - fib_mock_mtu: the mtu_result the mock writes into params (default: 0)
+ */
+struct fib_lookup_control {
+	int ret;
+	__u16 mtu_result;
+} fib_lookup_control = { .ret = BPF_FIB_LKUP_RET_SUCCESS, .mtu_result = 0 };
+
+void reset_fib_lookup_control(struct fib_lookup_control *c)
+{
+	c->ret = BPF_FIB_LKUP_RET_SUCCESS;
+	c->mtu_result = 0;
+}
+
 #define fib_lookup mock_fib_lookup
 
 long mock_fib_lookup(void *ctx __maybe_unused,
-		     struct bpf_fib_lookup *params __maybe_unused,
+		     struct bpf_fib_lookup *params,
 		     int plen __maybe_unused, __u32 flags __maybe_unused)
 {
 	fib_lookup_recorder.flags = flags;
-	return 0;
+	if (params)
+		params->mtu_result = fib_lookup_control.mtu_result;
+	return fib_lookup_control.ret;
 }
 
 #include "lib/dbg.h"
@@ -63,6 +101,7 @@ long mock_fib_lookup(void *ctx __maybe_unused,
 #include "lib/fib.h"
 
 ASSIGN_CONFIG(bool, supports_fib_lookup_skip_neigh, true)
+ASSIGN_CONFIG(bool, supports_fib_lookup_mark, true)
 
 CHECK("tc", "fib_do_redirect_happy_path")
 int test1_check(struct __ctx_buff *ctx)
@@ -193,9 +232,10 @@ int test2_check(struct __ctx_buff *ctx)
 
 		fib_redirect(ctx, false, &params, true, &ext_err, &oif);
 
-		if (fib_lookup_recorder.flags != BPF_FIB_LOOKUP_SKIP_NEIGH)
-			test_fatal("expected flags %x, got %d",
-				   BPF_FIB_LOOKUP_SKIP_NEIGH,
+		if (fib_lookup_recorder.flags !=
+		    (BPF_FIB_LOOKUP_SKIP_NEIGH | BPF_FIB_LOOKUP_MARK))
+			test_fatal("expected flags %x, got %x",
+				   BPF_FIB_LOOKUP_SKIP_NEIGH | BPF_FIB_LOOKUP_MARK,
 				   fib_lookup_recorder.flags);
 
 		reset_fib_lookup_recorder(&fib_lookup_recorder);
@@ -211,9 +251,10 @@ int test2_check(struct __ctx_buff *ctx)
 
 		fib_redirect_v4(ctx, 0, &hdr, true, true, &ext_err, &oif, 0);
 
-		if (fib_lookup_recorder.flags != BPF_FIB_LOOKUP_SKIP_NEIGH)
-			test_fatal("expected flags %x, got %d",
-				   BPF_FIB_LOOKUP_SKIP_NEIGH,
+		if (fib_lookup_recorder.flags !=
+		    (BPF_FIB_LOOKUP_SKIP_NEIGH | BPF_FIB_LOOKUP_MARK))
+			test_fatal("expected flags %x, got %x",
+				   BPF_FIB_LOOKUP_SKIP_NEIGH | BPF_FIB_LOOKUP_MARK,
 				   fib_lookup_recorder.flags);
 
 		reset_fib_lookup_recorder(&fib_lookup_recorder);
@@ -229,9 +270,77 @@ int test2_check(struct __ctx_buff *ctx)
 
 		fib_redirect_v6(ctx, 0, &hdr6, true, true, &ext_err, &oif, 0);
 
-		if (fib_lookup_recorder.flags != BPF_FIB_LOOKUP_SKIP_NEIGH)
-			test_fatal("expected flags %x, got %d",
-				   BPF_FIB_LOOKUP_SKIP_NEIGH,
+		if (fib_lookup_recorder.flags !=
+		    (BPF_FIB_LOOKUP_SKIP_NEIGH | BPF_FIB_LOOKUP_MARK))
+			test_fatal("expected flags %x, got %x",
+				   BPF_FIB_LOOKUP_SKIP_NEIGH | BPF_FIB_LOOKUP_MARK,
+				   fib_lookup_recorder.flags);
+
+		reset_fib_lookup_recorder(&fib_lookup_recorder);
+	});
+
+	test_finish();
+}
+
+CHECK("tc", "fib_redirect_frag_needed_not_forwarded")
+int test3_check(struct __ctx_buff *ctx)
+{
+	test_init();
+
+	/* When the FIB returns BPF_FIB_LKUP_RET_FRAG_NEEDED, fib_redirect_v4
+	 * must NOT attempt to forward the packet (i.e. must not call
+	 * redirect_neigh). Instead it should synthesise an ICMP Frag-Needed
+	 * error; full ICMP generation is exercised by integration tests that
+	 * supply a properly formed packet.
+	 */
+	TEST("frag_needed_skips_redirect_neigh", {
+		struct iphdr hdr = { .version = 4, .ihl = 5, .saddr = 0x0101010a,
+				     .daddr = 0x0202020a, .protocol = IPPROTO_UDP };
+		int oif = 0;
+		__s8 ext_err;
+
+		/* Configure mock to return FRAG_NEEDED with MTU 1400 */
+		fib_lookup_control.ret = BPF_FIB_LKUP_RET_FRAG_NEEDED;
+		fib_lookup_control.mtu_result = 1400;
+
+		reset_redir_neigh_recorder(&redir_neigh_recorder);
+
+		fib_redirect_v4(ctx, 0, &hdr, false, false, &ext_err, &oif, 0);
+
+		reset_fib_lookup_control(&fib_lookup_control);
+
+		/* redirect_neigh must NOT have been called: the packet must not
+		 * be forwarded as-is when FRAG_NEEDED is returned.
+		 */
+		if (redir_neigh_recorder.ifindex != 0)
+			test_fatal("redirect_neigh was called but should not be "
+				   "on FRAG_NEEDED: ifindex=%u",
+				   redir_neigh_recorder.ifindex);
+	});
+
+	test_finish();
+}
+
+CHECK("tc", "fib_lookup_mark_flag_set_when_supported")
+int test4_check(struct __ctx_buff *ctx)
+{
+	test_init();
+
+	/* When supports_fib_lookup_mark is true (set above), the
+	 * BPF_FIB_LOOKUP_MARK flag should be ORed into the fib_lookup flags.
+	 */
+	TEST("mark_flag_included_in_fib_lookup", {
+		struct bpf_fib_lookup_padded params = { 0 };
+		int oif = 0;
+		__s8 ext_err;
+
+		if (!neigh_resolver_available())
+			test_fatal("expected neigh_resolver_available true");
+
+		fib_redirect(ctx, false, &params, true, &ext_err, &oif);
+
+		if (!(fib_lookup_recorder.flags & BPF_FIB_LOOKUP_MARK))
+			test_fatal("expected BPF_FIB_LOOKUP_MARK in flags, got %x",
 				   fib_lookup_recorder.flags);
 
 		reset_fib_lookup_recorder(&fib_lookup_recorder);

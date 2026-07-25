@@ -655,6 +655,33 @@ var HaveFibLookupSrc = sync.OnceValue(func() error {
 	return nil
 })
 
+// HaveFibLookupMark tests whether or not the kernel supports the
+// BPF_FIB_LOOKUP_MARK flag for bpf_fib_lookup (kernel >= 6.10).
+// https://lore.kernel.org/bpf/20240405095307.460-1-n.zhandarovich@fintech.ru/
+var HaveFibLookupMark = sync.OnceValue(func() error {
+	objs, err := loadProbesObjects()
+	if err != nil {
+		return err
+	}
+	defer objs.Close()
+
+	ret, err := objs.ProbeFibLookupMark.Run(&ebpf.RunOptions{
+		// Newer kernels require that data is at least 14 bytes:
+		// https://github.com/torvalds/linux/commit/6b3d638ca897e099fa99bd6d02189d3176f80a47
+		Data:   make([]byte, 14),
+		Repeat: 1,
+	})
+	if err != nil {
+		return fmt.Errorf("running probe: %w", err)
+	}
+
+	if ret != 0 {
+		return ErrNotSupported
+	}
+
+	return nil
+})
+
 // CreateHeaderFiles creates C header files with macros indicating which BPF
 // features are available in the kernel.
 func CreateHeaderFiles(headerDir string, probes *FeatureProbes) error {

@@ -7032,6 +7032,11 @@ struct bpf_fib_lookup {
 
 	__u8	smac[6];     /* ETH_ALEN */
 	__u8	dmac[6];     /* ETH_ALEN */
+
+	/* input: when the lookup is to be performed with a specific mark,
+	 * requires the BPF_FIB_LOOKUP_MARK flag to be set (kernel >= 6.10).
+	 */
+	__u32	mark;
 };
 
 struct bpf_redir_neigh {

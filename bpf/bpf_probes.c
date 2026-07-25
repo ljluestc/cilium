@@ -40,4 +40,10 @@ int probe_fib_lookup_src(struct __ctx_buff *ctx)
 	return probe_fib_lookup_with_flag(ctx, BPF_FIB_LOOKUP_SRC);
 }
 
+__section_entry
+int probe_fib_lookup_mark(struct __ctx_buff *ctx)
+{
+	return probe_fib_lookup_with_flag(ctx, BPF_FIB_LOOKUP_MARK);
+}
+
 BPF_LICENSE("Dual BSD/GPL");

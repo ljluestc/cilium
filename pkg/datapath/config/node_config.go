@@ -76,6 +76,8 @@ type Node struct {
 	ServiceLoopbackIPv4 types.V4Addr `config:"service_loopback_ipv4"`
 	// IPv6 source address used for SNAT when a Pod talks to itself over a Service.
 	ServiceLoopbackIPv6 types.V6Addr `config:"service_loopback_ipv6"`
+	// Whether or not BPF_FIB_LOOKUP_MARK is supported (kernel >= 6.10).
+	SupportsFIBLookupMark bool `config:"supports_fib_lookup_mark"`
 	// Whether or not BPF_FIB_LOOKUP_SKIP_NEIGH is supported.
 	SupportsFIBLookupSkipNeigh bool `config:"supports_fib_lookup_skip_neigh"`
 	// Whether or not BPF_FIB_LOOKUP_SRC is supported.
@@ -99,5 +101,5 @@ func NewNode() *Node {
 		cast[types.V6Addr]([]byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}),
 		cast[types.V4Addr]([]byte{0x0, 0x0, 0x0, 0x0}),
 		cast[types.V6Addr]([]byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}),
-		false, false, 0x0, 0x0, 0x0}
+		false, false, false, 0x0, 0x0, 0x0}
 }

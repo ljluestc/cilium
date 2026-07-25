@@ -75,7 +75,11 @@ static __u32 BPF_FUNC(get_smp_processor_id);
  */
 struct bpf_fib_lookup_padded {
 	struct bpf_fib_lookup l;
-	__u8 pad[2];
+	/* Padding to accommodate future kernel struct extensions.
+	 * Note: struct bpf_fib_lookup was extended with a 'mark' field
+	 * in kernel 6.10 (BPF_FIB_LOOKUP_MARK). The struct is now 72 bytes.
+	 */
+	__u8 pad[4];
 };
 
 /* Routing helpers */

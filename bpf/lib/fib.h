@@ -10,6 +10,8 @@
 #include "network_device.h"
 #include "neigh.h"
 #include "l3.h"
+#include "icmp.h"
+#include "icmp6.h"
 
 static __always_inline bool
 neigh_resolver_without_nh_available()
@@ -152,10 +154,22 @@ out_send:
 }
 
 static __always_inline __u32
-fib_lookup_skip_neigh() {
+fib_lookup_skip_neigh(void) {
 	if (neigh_resolver_available() &&
 	    CONFIG(supports_fib_lookup_skip_neigh))
 		return BPF_FIB_LOOKUP_SKIP_NEIGH;
+	return 0;
+}
+
+/* fib_lookup_mark returns the BPF_FIB_LOOKUP_MARK flag when the kernel
+ * supports mark-based FIB routing (kernel >= 6.10). The flag instructs the
+ * FIB lookup to honour the packet mark when selecting a route, matching the
+ * behaviour of the regular kernel forwarding path under policy-based routing.
+ */
+static __always_inline __u32
+fib_lookup_mark(void) {
+	if (CONFIG(supports_fib_lookup_mark))
+		return BPF_FIB_LOOKUP_MARK;
 	return 0;
 }
 
@@ -167,11 +181,31 @@ fib_redirect(struct __ctx_buff *ctx, const bool needs_l2_check,
 	int ret;
 
 	ret = (int)fib_lookup(ctx, &fib_params->l, sizeof(fib_params->l),
-			      fib_lookup_skip_neigh());
+			      fib_lookup_skip_neigh() | fib_lookup_mark());
 	switch (ret) {
 	case BPF_FIB_LKUP_RET_SUCCESS:
 	case BPF_FIB_LKUP_RET_NO_NEIGH:
 		break;
+	case BPF_FIB_LKUP_RET_FRAG_NEEDED:
+		/* The FIB determined that fragmentation is required. Build and
+		 * return an appropriate ICMP error to the sender.
+		 */
+		if (fib_params->l.family == AF_INET6) {
+#ifdef ENABLE_IPV6
+			ret = generate_icmp6_pkt_too_big(ctx, fib_params->l.mtu_result);
+#else
+			ret = DROP_FRAG_NEEDED;
+#endif
+		} else {
+#ifdef ENABLE_IPV4
+			ret = generate_icmp4_frag_needed(ctx, fib_params->l.mtu_result);
+#else
+			ret = DROP_FRAG_NEEDED;
+#endif
+		}
+		if (IS_ERR(ret))
+			return ret;
+		return redirect_self(ctx);
 	default:
 		*ext_err = (__s8)ret;
 		return DROP_NO_FIB;
@@ -204,6 +238,16 @@ fib_lookup_v6(struct __ctx_buff *ctx, struct bpf_fib_lookup_padded *fib_params,
 		       (union v6addr *)ipv6_dst);
 
 	flags |= fib_lookup_skip_neigh();
+
+#if __ctx_is == __ctx_skb
+	/* BPF_FIB_LOOKUP_MARK is only meaningful for TC (SKB) programs;
+	 * XDP has no packet mark concept.
+	 */
+	if (CONFIG(supports_fib_lookup_mark)) {
+		fib_params->l.mark = ctx->mark;
+		flags |= BPF_FIB_LOOKUP_MARK;
+	}
+#endif
 
 	return (int)fib_lookup(ctx, &fib_params->l, sizeof(fib_params->l), flags);
 };
@@ -258,6 +302,11 @@ fib_redirect_v6(struct __ctx_buff *ctx, int l3_off,
 	case BPF_FIB_LKUP_RET_SUCCESS:
 	case BPF_FIB_LKUP_RET_NO_NEIGH:
 		break;
+	case BPF_FIB_LKUP_RET_FRAG_NEEDED:
+		ret = generate_icmp6_pkt_too_big(ctx, fib_params.l.mtu_result);
+		if (IS_ERR(ret))
+			return ret;
+		return redirect_self(ctx);
 	default:
 		*ext_err = (__s8)fib_result;
 		return DROP_NO_FIB;
@@ -290,6 +339,16 @@ fib_lookup_v4(struct __ctx_buff *ctx, struct bpf_fib_lookup_padded *fib_params,
 	fib_params->l.ipv4_dst	= ipv4_dst;
 
 	flags |= fib_lookup_skip_neigh();
+
+#if __ctx_is == __ctx_skb
+	/* BPF_FIB_LOOKUP_MARK is only meaningful for TC (SKB) programs;
+	 * XDP has no packet mark concept.
+	 */
+	if (CONFIG(supports_fib_lookup_mark)) {
+		fib_params->l.mark = ctx->mark;
+		flags |= BPF_FIB_LOOKUP_MARK;
+	}
+#endif
 
 	return (int)fib_lookup(ctx, &fib_params->l, sizeof(fib_params->l), flags);
 }
@@ -340,6 +399,11 @@ fib_redirect_v4(struct __ctx_buff *ctx, int l3_off,
 	case BPF_FIB_LKUP_RET_SUCCESS:
 	case BPF_FIB_LKUP_RET_NO_NEIGH:
 		break;
+	case BPF_FIB_LKUP_RET_FRAG_NEEDED:
+		ret = generate_icmp4_frag_needed(ctx, fib_params.l.mtu_result);
+		if (IS_ERR(ret))
+			return ret;
+		return redirect_self(ctx);
 	default:
 		*ext_err = (__s8)fib_result;
 		return DROP_NO_FIB;
